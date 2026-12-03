@@ -1,0 +1,276 @@
+<?php
+namespace App\Services;
+
+use App\Models\{Fact, Project, Question, Section, Source};
+use Illuminate\Support\Facades\Storage;
+
+class Pipeline
+{
+    const SINGLE = ['phone', 'email', 'address', 'hours', 'category'];
+    const FIELDS = ['phone', 'email', 'address', 'hours', 'category', 'service', 'price', 'about', 'social'];
+    const AI_SECTIONS = ['hero', 'about', 'services'];
+    const SCHEMA = [
+        'hero' => '"hero":{"headline":"","subheadline":"","cta_label":""}',
+        'about' => '"about":{"title":"","body":""}',
+        'services' => '"services":{"title":"","intro":"","items":[{"name":"","description":""}]}',
+    ];
+
+    public function __construct(private Gemini $ai, private SourceFetcher $fetch) {}
+
+    // ───────────── 1. Ingest + extract ─────────────
+    public function run(Project $p): void
+    {
+        set_time_limit(300);
+        $p->update(['status' => 'processing']);
+
+        $known = $p->sources()->pluck('url')->all();
+        foreach ($p->links ?? [] as $u) if (!in_array($u, $known)) $this->ingestUrl($p, $u, 'link');
+        if ($p->gbp_url && !in_array($p->gbp_url, $known)) $this->ingestUrl($p, $p->gbp_url, 'gbp');
+
+        foreach ($p->sources()->where('kind', 'file')->where('status', 'pending')->get() as $s) {
+            $s->text = $this->fetch->file(Storage::disk('public')->path($s->path), $s->mime);
+            $s->status = 'ok';
+            $s->save();
+            $this->extract($p, $s);
+        }
+        if (!$p->questions()->where('kind', 'disambiguation')->exists()) $this->discover($p);
+        $this->finalize($p);
+    }
+
+    private function ingestUrl(Project $p, string $url, string $kind): void
+    {
+        $r = $this->fetch->url($url);
+        $s = $p->sources()->create(['kind' => $kind, 'label' => $url, 'url' => $url, 'text' => $r['text'], 'status' => $r['status'], 'note' => $r['note']]);
+        if ($r['status'] === 'ok') { $this->extract($p, $s); return; }
+        $p->questions()->create([
+            'kind' => 'blocked_source', 'source_id' => $s->id,
+            'prompt' => "We couldn't read $url ({$r['note']}) Paste anything useful from it (bio, phone, hours, services, prices), or skip it.",
+        ]);
+    }
+
+    /** Extract facts from ONE source. Every fact must carry a verbatim quote that exists in the source. */
+    private function extract(Project $p, Source $s): void
+    {
+        $prompt = "Extract facts about the business \"{$p->business_name}\" ({$p->city}) from the source below.\n"
+            . "RULES: only facts explicitly stated; never infer or guess; ignore other businesses; if the source is not about this business return an empty list.\n"
+            . "Fields: phone, email, address, hours (one string), category (e.g. salon), service (\"Name\" or \"Name: description as written\"), price (\"Item | amount exactly as written\"), about (one factual statement), social (full URL).\n"
+            . "For each fact give \"evidence\": a SHORT VERBATIM quote from the source.\n"
+            . 'Return JSON: {"facts":[{"field":"","value":"","evidence":""}]}' . "\n\nSOURCE: {$s->label}\n";
+        $parts = [];
+        $verify = filled($s->text);
+        if ($verify) {
+            $parts[] = ['text' => $prompt . mb_substr($s->text, 0, 30000)];
+        } elseif ($s->path && ($mime = $s->mime)) {
+            $b64 = base64_encode(Storage::disk('public')->get($s->path));
+            $parts = [['text' => $prompt . '(see attached file)'], ['inline_data' => ['mime_type' => $mime, 'data' => $b64]]];
+        } else return;
+
+        $out = Gemini::json($this->ai->generate($parts, json: true)['text'])['facts'] ?? [];
+        $norm = fn($t) => preg_replace('/[^a-z0-9]/', '', mb_strtolower((string) $t));
+        foreach ($out as $f) {
+            $field = $f['field'] ?? ''; $val = trim((string) ($f['value'] ?? ''));
+            if (!in_array($field, self::FIELDS) || $val === '') continue;
+            if ($verify && !str_contains($norm($s->text), $norm($f['evidence'] ?? '~'))) continue; // hallucination guard
+            $p->facts()->create(['source_id' => $s->id, 'field' => $field, 'value' => $val,
+                'evidence' => $f['evidence'] ?? null, 'origin' => $s->label]);
+        }
+    }
+
+    // ───────────── 2. Web search + "which business?" ─────────────
+    private function discover(Project $p): void
+    {
+        $hints = trim(($p->gbp_url ? "Google listing the owner gave: {$p->gbp_url}\n" : '') . implode("\n", $p->links ?? []));
+        $res = $this->ai->generate(
+            "Use Google Search to find real businesses named \"{$p->business_name}\" in or near {$p->city}. Different businesses with similar names count separately. "
+            . "Never invent one; return an empty list if you find none. Return ONLY JSON: {\"candidates\":[{\"name\":\"\",\"address\":\"\",\"website\":\"\",\"summary\":\"\"}]} (max 5).\n$hints",
+            search: true);
+        $c = array_slice(Gemini::json($res['text'])['candidates'] ?? [], 0, 5);
+        if (!$c) return;
+        $p->questions()->create([
+            'kind' => 'disambiguation',
+            'prompt' => count($c) > 1
+                ? "We found several businesses matching \"{$p->business_name}\" in {$p->city}. Which one is yours?"
+                : "We found this business on the web. Is it yours?",
+            'options' => $c,
+        ]);
+    }
+
+    private function enrich(Project $p, array $c): void
+    {
+        $res = $this->ai->generate(
+            "Using Google Search, report ONLY what public sources state about the business \"{$c['name']}\" at \"{$c['address']}\": phone, email, opening hours, services, prices, social links. Write 'unknown' for anything not found. Do not guess.",
+            search: true);
+        $text = "Business: {$c['name']}\nAddress: {$c['address']}\nWebsite: " . ($c['website'] ?? '') . "\nSummary: " . ($c['summary'] ?? '') . "\n\n" . $res['text'];
+        $s = $p->sources()->create(['kind' => 'search', 'label' => "Web search: {$c['name']}", 'text' => $text, 'status' => 'ok',
+            'note' => 'Via Google Search grounding: ' . implode(', ', array_slice($res['sources'], 0, 5))]);
+        $this->extract($p, $s);
+        if (!empty($c['website']) && !$p->sources()->where('url', $c['website'])->exists()) $this->ingestUrl($p, $c['website'], 'link');
+    }
+
+    // ───────────── 3. Conflicts + missing info → questions ─────────────
+    public function finalize(Project $p): void
+    {
+        $waiting = $p->openQuestions()->whereIn('kind', ['disambiguation', 'blocked_source'])->exists();
+        if (!$waiting) { $this->detectConflicts($p); $this->detectMissing($p); }
+        $p->update(['status' => $p->openQuestions()->exists() ? 'needs_input' : (in_array($p->status, ['generated', 'published']) ? $p->status : 'ready')]);
+    }
+
+    private function norm(string $field, string $v): string
+    {
+        return match ($field) {
+            'phone' => substr(preg_replace('/\D/', '', $v), -10),
+            'email' => mb_strtolower(trim($v)),
+            default => preg_replace('/[^a-z0-9]/', '', mb_strtolower($v)),
+        };
+    }
+
+    private function detectConflicts(Project $p): void
+    {
+        foreach (self::SINGLE as $field) {
+            $facts = $p->facts()->where('field', $field)->whereIn('status', ['active', 'conflict'])->get();
+            if ($facts->contains('origin', 'user')) continue;           // user already decided
+            $distinct = $facts->unique(fn($f) => $this->norm($field, $f->value));
+            if ($distinct->count() < 2) { $facts->each->update(['status' => 'active']); continue; }
+            if ($p->openQuestions()->where('kind', 'conflict')->where('field', $field)->exists()) continue;
+            $facts->each->update(['status' => 'conflict']);
+            $p->questions()->create([
+                'kind' => 'conflict', 'field' => $field,
+                'prompt' => "Your sources disagree about the $field. Which is correct?",
+                'options' => $distinct->map(fn($f) => ['id' => $f->id, 'value' => $f->value, 'origin' => $f->origin])->values()->all(),
+            ]);
+        }
+    }
+
+    private function detectMissing(Project $p): void
+    {
+        $has = fn($f) => $p->facts()->where('field', $f)->where('status', 'active')->exists();
+        $need = [];
+        if (!$has('phone') && !$has('email')) $need['contact'] = 'We could not find a phone number or email for customers to reach you. What should we show?';
+        if (!$has('address')) $need['address'] = 'We could not find a street address. What is it? (Skip if you are online/mobile only.)';
+        if (!$has('service')) $need['service'] = 'We could not find what you offer. List your services, one per line.';
+        foreach ($need as $field => $prompt)
+            if (!$p->questions()->where('kind', 'missing')->where('field', $field)->exists())
+                $p->questions()->create(['kind' => 'missing', 'field' => $field, 'prompt' => $prompt]);
+    }
+
+    public function answer(Project $p, Question $q, ?string $choice, ?string $custom): void
+    {
+        set_time_limit(300);
+        $custom = trim((string) $custom);
+        $user = fn($field, $val) => $p->facts()->create(['field' => $field, 'value' => $val, 'origin' => 'user']);
+
+        switch ($q->kind) {
+            case 'disambiguation':
+                if (is_numeric($choice) && isset($q->options[(int) $choice])) $this->enrich($p, $q->options[(int) $choice]);
+                break;
+            case 'blocked_source':
+                if ($choice !== 'skip' && $custom !== '') {
+                    $s = $p->sources()->create(['kind' => 'paste', 'label' => 'Pasted by owner (instead of ' . ($q->source?->url ?? 'link') . ')', 'text' => $custom, 'status' => 'ok']);
+                    $this->extract($p, $s);
+                }
+                break;
+            case 'conflict':
+                $p->facts()->where('field', $q->field)->where('status', 'conflict')->get()->each(
+                    fn($f) => $f->update(['status' => ($choice !== 'custom' && $choice !== 'skip' && $f->id == $choice) || $this->sameAsChosen($p, $q->field, $choice, $f) ? 'active' : 'rejected']));
+                if ($choice === 'custom' && $custom !== '') $user($q->field, $custom);
+                break;
+            case 'missing':
+                if ($choice === 'skip' || $custom === '') break;
+                if ($q->field === 'service') foreach (preg_split('/\R/', $custom) as $l) { if (trim($l) !== '') $user('service', trim($l)); }
+                elseif ($q->field === 'contact') $user(str_contains($custom, '@') ? 'email' : 'phone', $custom);
+                else $user($q->field, $custom);
+                break;
+        }
+        $q->update(['answer' => $choice === 'custom' || $q->kind !== 'disambiguation' ? ($custom ?: $choice) : $choice, 'resolved' => true]);
+        $this->finalize($p);
+    }
+
+    private function sameAsChosen(Project $p, string $field, ?string $choice, Fact $f): bool
+    {
+        $c = is_numeric($choice) ? Fact::find($choice) : null;   // duplicates of the chosen value from other sources stay active
+        return $c && $this->norm($field, $c->value) === $this->norm($field, $f->value);
+    }
+
+    // ───────────── 4. Generate / regenerate ─────────────
+    public function facts(Project $p): array
+    {
+        $out = ['business_name' => $p->business_name, 'city' => $p->city];
+        $multi = ['service' => 'services', 'price' => 'prices', 'about' => 'about_facts', 'social' => 'socials'];
+        foreach ($p->facts()->where('status', 'active')->get() as $f) {
+            if (isset($multi[$f->field])) $out[$multi[$f->field]][] = $f->value;
+            else $out[$f->field] = $f->value;
+        }
+        foreach ($out as $k => $v) if (is_array($v)) $out[$k] = array_values(array_unique($v));
+        return $out;
+    }
+
+    public function generate(Project $p): void
+    {
+        set_time_limit(300);
+        $facts = $this->facts($p);
+        $keys = array_values(array_filter(self::AI_SECTIONS, fn($k) => $k !== 'services' || !empty($facts['services'])));
+        $copy = $this->copy($facts, $keys);
+        $p->sections()->delete();
+        $static = $this->staticSections($p, $facts);
+        $i = 0;
+        foreach (['hero', 'about', 'services', 'pricing', 'gallery', 'contact'] as $type) {
+            $content = $copy[$type] ?? $static[$type] ?? null;
+            if (!$content) continue;
+            $p->sections()->create(['type' => $type, 'position' => $i++, 'content' => $content,
+                'warnings' => in_array($type, self::AI_SECTIONS) ? $this->guard($content, $facts) : []]);
+        }
+        $p->update(['status' => $p->status === 'published' ? 'published' : 'generated']);
+    }
+
+    public function regenerate(Section $s, ?string $instruction): void
+    {
+        $p = $s->project; $facts = $this->facts($p);
+        if (in_array($s->type, self::AI_SECTIONS)) {
+            $content = $this->copy($facts, [$s->type], $instruction, $s->content)[$s->type] ?? $s->content;
+            $s->update(['content' => $content, 'warnings' => $this->guard($content, $facts)]);
+        } else {
+            $content = $this->staticSections($p, $facts)[$s->type] ?? $s->content;
+            $s->update(['content' => $content, 'warnings' => []]);
+        }
+    }
+
+    private function copy(array $facts, array $keys, ?string $instr = null, ?array $current = null): array
+    {
+        $schema = '{' . implode(',', array_map(fn($k) => self::SCHEMA[$k], $keys)) . '}';
+        $prompt = "You write website copy for a small business using ONLY the FACTS JSON below.\n"
+            . "GOLDEN RULE: never invent facts. No made-up numbers, years, awards, prices, testimonials, guarantees, staff names or locations. Do not claim anything not in FACTS.\n"
+            . "If there is little to say, write less. Warm, clear, concise. Service items must map 1:1 to FACTS.services; description only restates what FACTS gives (else \"\").\n"
+            . ($instr ? "Owner's instruction for this rewrite (still obey the golden rule): $instr\nCurrent text: " . json_encode($current) . "\n" : '')
+            . "Return JSON exactly shaped like $schema\n\nFACTS:\n" . json_encode($facts, JSON_UNESCAPED_UNICODE);
+        return Gemini::json($this->ai->generate($prompt, json: true)['text']);
+    }
+
+    /** Sections built straight from facts: the AI never touches phone numbers, prices, hours or photos. */
+    private function staticSections(Project $p, array $f): array
+    {
+        $o = [];
+        if (!empty($f['prices'])) $o['pricing'] = ['title' => 'Pricing', 'items' => array_map(function ($v) {
+            [$n, $pr] = array_pad(array_map('trim', explode('|', $v, 2)), 2, '');
+            return ['name' => $n, 'price' => $pr];
+        }, $f['prices'])];
+        $imgs = $p->sources()->where('kind', 'file')->where('mime', 'like', 'image/%')->pluck('path')->map(fn($x) => Storage::disk('public')->url($x))->all();
+        if ($imgs) $o['gallery'] = ['title' => 'Gallery', 'images' => $imgs];
+        $c = array_filter(['phone' => $f['phone'] ?? null, 'email' => $f['email'] ?? null, 'address' => $f['address'] ?? null, 'hours' => $f['hours'] ?? null, 'socials' => $f['socials'] ?? null]);
+        if ($c) $o['contact'] = ['title' => 'Contact'] + $c;
+        return $o;
+    }
+
+    /** Flag numbers / emails / URLs in AI copy that appear nowhere in the verified facts. */
+    private function guard(array $content, array $facts): array
+    {
+        $blob = json_encode($facts, JSON_UNESCAPED_UNICODE);
+        $tok = fn($t) => collect((preg_match_all('/\d[\d\s,.\-]*\d|\d/', $t, $m) ? $m[0] : []))->map(fn($x) => preg_replace('/\D/', '', $x))->all();
+        $known = $tok($blob); $warn = [];
+        array_walk_recursive($content, function ($s) use (&$warn, $tok, $known, $blob) {
+            foreach ($tok((string) $s) as $n) if (!in_array($n, $known)) $warn[] = "Number \"$n\" is not in your sources.";
+            if (preg_match_all('~[\w.+-]+@[\w-]+\.[\w.]+|https?://\S+~i', (string) $s, $m))
+                foreach ($m[0] as $x) if (stripos($blob, $x) === false) $warn[] = "\"$x\" is not in your sources.";
+        });
+        return array_values(array_unique($warn));
+    }
+}
