@@ -1,114 +1,140 @@
 @extends('layout')
 @section('title', $p->business_name)
 @section('content')
-<div class="flex flex-wrap items-center justify-between gap-3">
-  <div><h1 class="text-2xl font-bold">{{ $p->business_name }} <span class="text-slate-400 font-normal">· {{ $p->city }}</span></h1>
-    <span class="text-xs uppercase tracking-wide bg-slate-200 rounded px-2 py-0.5">{{ str_replace('_',' ',$p->status) }}</span>
-    <span class="text-xs text-slate-500 ml-2">Bookmark this page: it's your private edit link.</span></div>
-  <div class="flex gap-2">
-    <form method="post" action="{{ route('projects.rerun',$p) }}">@csrf<button class="border rounded px-3 py-1.5 text-sm bg-white">Retry reading sources</button></form>
-    @if($p->sections->count())<a href="{{ route('projects.preview',$p) }}" target="_blank" class="border rounded px-3 py-1.5 text-sm bg-white">Preview</a>@endif
+@php
+  $open=$p->questions->count(); $has=$p->sections->count();
+  $steps=[['Read sources',true],['Confirm details',$open===0],['Edit your site',$has>0],['Publish',$p->status==='published']];
+  $cur=collect($steps)->search(fn($s)=>!$s[1]); $cur=$cur===false?4:$cur;
+  $liveUrl=$p->slug?url('/s/'.$p->slug):null;
+  $short=fn($s)=>match($s->type){'hero'=>$s->content['headline']??'','about'=>$s->content['title']??'','services'=>count($s->content['items']??[]).' services','pricing'=>count($s->content['items']??[]).' items','contact'=>$s->content['phone']??($s->content['email']??''),'gallery'=>count($s->content['images']??[]).' photos',default=>''};
+@endphp
+
+<div class="flex flex-wrap items-end justify-between gap-4">
+  <div><h1 class="text-3xl font-bold">{{ $p->business_name }}</h1><p class="text-[var(--mute)]">{{ $p->city }}</p></div>
+  <div class="flex flex-wrap gap-2 items-center">
+    <form method="post" action="{{ route('projects.rerun',$p) }}">@csrf<button class="btn btn-sm">Re-read sources</button></form>
+    @if($has)<form method="post" action="{{ route('projects.publish',$p) }}">@csrf<button class="btn btn-primary">{{ $liveUrl ? 'Publish changes' : 'Publish website' }}</button></form>@endif
   </div>
 </div>
 
-@if($p->status==='published')
-<div class="rounded bg-indigo-50 border border-indigo-200 px-4 py-3">🌐 Live at <a class="font-semibold underline" target="_blank" href="{{ url('/s/'.$p->slug) }}">{{ url('/s/'.$p->slug) }}</a></div>
+<ol class="mt-6 grid grid-cols-2 sm:grid-cols-4 gap-2" aria-label="Progress">
+  @foreach($steps as $i=>[$name,$done])
+  <li class="rounded-lg px-3 py-2 text-sm border-[1.5px] {{ $done ? 'bg-[var(--soft)] border-transparent' : ($i===$cur ? 'bg-white border-[var(--brand)] font-semibold' : 'bg-white border-[var(--line)] text-[var(--mute)]') }}" @if($i===$cur) aria-current="step" @endif>
+    <span class="inline-grid place-items-center w-5 h-5 rounded-full text-xs mr-1 {{ $done ? 'bg-[var(--brand)] text-white' : 'bg-[var(--line)]' }}">{{ $done ? '✓' : $i+1 }}</span>{{ $name }}</li>
+  @endforeach
+</ol>
+
+@if($liveUrl)
+<div class="mt-5 panel p-4 flex flex-wrap items-center gap-3 border-[var(--brand)]">
+  <span class="font-semibold">Live</span><a href="{{ $liveUrl }}" target="_blank" rel="noopener" class="underline break-all">{{ $liveUrl }}</a>
+  <button type="button" class="btn btn-sm ml-auto" onclick="navigator.clipboard.writeText('{{ $liveUrl }}');this.innerText='Copied'">Copy link</button></div>
 @endif
 
-{{-- Questions: the golden rule in action --}}
+<div class="mt-8 grid gap-8 {{ $has ? 'lg:grid-cols-[minmax(0,1fr)_minmax(0,1.05fr)]' : 'max-w-3xl' }}">
+<div class="space-y-6 min-w-0">
+
+@if($open)
+<section aria-labelledby="qh"><h2 id="qh" class="text-xl font-bold">{{ $open }} {{ $open===1?'thing needs':'things need' }} your answer</h2>
+<p class="text-[var(--mute)] text-sm">We won't guess. Answer these and we'll continue.</p></section>
+@endif
 @foreach($p->questions as $q)
-<form method="post" action="{{ route('projects.answer',[$p,$q]) }}" class="bg-amber-50 border border-amber-300 rounded-xl p-5 space-y-3">
+<form method="post" action="{{ route('projects.answer',[$p,$q]) }}" class="panel p-5 space-y-3 border-l-[6px] !border-l-[var(--sun)]">
   @csrf
-  <div class="font-semibold">🤔 {{ $q->prompt }}</div>
+  <h3 class="font-bold text-lg">{{ $q->prompt }}</h3>
   @if($q->kind==='disambiguation')
     @foreach($q->options as $i=>$o)
-      <label class="flex gap-2 bg-white border rounded p-3"><input type="radio" name="choice" value="{{ $i }}" required>
-        <span><b>{{ $o['name'] ?? '' }}</b> — {{ $o['address'] ?? '' }}<br><span class="text-sm text-slate-600">{{ $o['summary'] ?? '' }} {{ $o['website'] ?? '' }}</span></span></label>
+    <label class="block cursor-pointer"><input type="radio" name="choice" value="{{ $i }}" required class="peer sr-only">
+      <span class="block rounded-lg border-[1.5px] border-[var(--line)] p-3 peer-checked:border-[var(--brand)] peer-checked:bg-[var(--soft)] peer-focus-visible:ring-2 peer-focus-visible:ring-[var(--sun)]"><b>{{ $o['name'] ?? '' }}</b>, {{ $o['address'] ?? '' }}<br><span class="text-sm text-[var(--mute)]">{{ $o['summary'] ?? '' }} {{ $o['website'] ?? '' }}</span></span></label>
     @endforeach
-    <label class="flex gap-2 bg-white border rounded p-3"><input type="radio" name="choice" value="none"> None of these, use only what I provided</label>
-    <button class="bg-indigo-600 text-white rounded px-4 py-2">Confirm</button>
+    <label class="block cursor-pointer"><input type="radio" name="choice" value="none" class="peer sr-only"><span class="block rounded-lg border-[1.5px] border-[var(--line)] p-3 peer-checked:border-[var(--brand)] peer-checked:bg-[var(--soft)]">None of these. Use only what I provided.</span></label>
+    <button class="btn btn-primary">Confirm</button>
   @elseif($q->kind==='conflict')
     @foreach($q->options as $o)
-      <label class="flex gap-2 bg-white border rounded p-3"><input type="radio" name="choice" value="{{ $o['id'] }}"><span><b>{{ $o['value'] }}</b> <span class="text-sm text-slate-500">from {{ \Illuminate\Support\Str::limit($o['origin'],60) }}</span></span></label>
+    <label class="block cursor-pointer"><input type="radio" name="choice" value="{{ $o['id'] }}" class="peer sr-only">
+      <span class="block rounded-lg border-[1.5px] border-[var(--line)] p-3 peer-checked:border-[var(--brand)] peer-checked:bg-[var(--soft)]"><b>{{ $o['value'] }}</b><br><span class="text-sm text-[var(--mute)]">from {{ \Illuminate\Support\Str::limit($o['origin'],70) }}</span></span></label>
     @endforeach
-    <label class="flex gap-2 bg-white border rounded p-3 items-center"><input type="radio" name="choice" value="custom"> Something else: <input name="custom" class="border rounded px-2 py-1 flex-1"></label>
-    <div class="flex gap-2"><button class="bg-indigo-600 text-white rounded px-4 py-2">Use this</button>
-    <button name="choice" value="skip" formnovalidate class="border rounded px-4 py-2 bg-white">Leave it off the site</button></div>
+    <label class="flex items-center gap-2 rounded-lg border-[1.5px] border-[var(--line)] p-3"><input type="radio" name="choice" value="custom"> Something else <input name="custom" class="field !py-1 flex-1" aria-label="Another value"></label>
+    <div class="flex flex-wrap gap-2"><button class="btn btn-primary">Use this</button><button name="choice" value="skip" formnovalidate class="btn">Leave it off the site</button></div>
   @else
-    <textarea name="custom" rows="3" class="w-full border rounded px-3 py-2" placeholder="Type here…"></textarea>
-    <div class="flex gap-2"><button name="choice" value="submit" class="bg-indigo-600 text-white rounded px-4 py-2">Save</button>
-    <button name="choice" value="skip" class="border rounded px-4 py-2 bg-white">Skip</button></div>
+    <textarea name="custom" rows="3" class="field" placeholder="Type it here" aria-label="Your answer"></textarea>
+    <div class="flex gap-2"><button name="choice" value="submit" class="btn btn-primary">Save answer</button><button name="choice" value="skip" class="btn">Skip</button></div>
   @endif
 </form>
 @endforeach
 
-{{-- Generate --}}
-@if(!$p->questions->count())
-<form method="post" action="{{ route('projects.generate',$p) }}" onsubmit="this.querySelector('button').innerText='Writing your site…'">@csrf
-  <button class="bg-indigo-600 text-white rounded px-5 py-2.5 font-medium">{{ $p->sections->count() ? '↻ Regenerate whole site' : '✨ Generate my website' }}</button>
-  @if($p->sections->count())<span class="text-sm text-slate-500 ml-2">This replaces your manual edits.</span>@endif
+@if(!$open)
+<form method="post" action="{{ route('projects.generate',$p) }}" onsubmit="this.querySelector('button').disabled=true;this.querySelector('button').innerText='Writing your site…'" class="{{ $has ? '' : 'panel p-6' }}">@csrf
+  @unless($has)<h2 class="text-xl font-bold">Everything is confirmed.</h2><p class="text-[var(--mute)] mb-4">We'll write your website using only the facts below.</p>@endunless
+  <button class="btn {{ $has ? '' : 'btn-primary !py-3' }}">{{ $has ? 'Regenerate whole site' : 'Write my website' }}</button>
+  @if($has)<span class="hint ml-2">Replaces manual edits.</span>@endif
 </form>
 @endif
 
-{{-- Section editor --}}
 @foreach($p->sections as $s)
-@php($c=$s->content)
-<div class="bg-white border rounded-xl p-5">
-  <div class="flex items-center justify-between mb-3"><h2 class="font-semibold capitalize">{{ $s->type }}</h2></div>
-  @foreach($s->warnings ?? [] as $w)<div class="text-sm bg-red-50 border border-red-200 text-red-700 rounded px-3 py-1 mb-2">⚠ {{ $w }} Please check or remove it.</div>@endforeach
-  <form method="post" action="{{ route('sections.update',[$p,$s]) }}" class="space-y-2">@csrf
+<details class="panel group" @if(count($s->warnings ?? [])) open @endif>
+  <summary class="flex items-center gap-3 p-4 cursor-pointer list-none">
+    <span class="display font-bold capitalize">{{ $s->type }}</span>
+    <span class="text-sm text-[var(--mute)] truncate flex-1">{{ \Illuminate\Support\Str::limit($short($s),60) }}</span>
+    @if(count($s->warnings ?? []))<span class="text-xs font-semibold rounded-full px-2 py-0.5 bg-[var(--sun)]">Check facts</span>@endif
+    <span class="text-[var(--mute)] group-open:rotate-180 transition-transform">▾</span></summary>
+  <div class="px-4 pb-4 space-y-3 border-t border-[var(--line)] pt-4">
+  @foreach($s->warnings ?? [] as $w)<div class="text-sm rounded-lg bg-amber-50 border border-amber-300 px-3 py-2">{{ $w }} Check it against your sources, or remove it.</div>@endforeach
+  @php($c=$s->content)
+  <form method="post" action="{{ route('sections.update',[$p,$s]) }}" class="space-y-3">@csrf
     @switch($s->type)
       @case('hero')
-        <input name="headline" value="{{ $c['headline'] ?? '' }}" class="w-full border rounded px-3 py-2 font-semibold" placeholder="Headline">
-        <input name="subheadline" value="{{ $c['subheadline'] ?? '' }}" class="w-full border rounded px-3 py-2" placeholder="Sub-headline">
-        <input name="cta_label" value="{{ $c['cta_label'] ?? '' }}" class="w-full border rounded px-3 py-2" placeholder="Button text">
+        <div><label class="label">Headline</label><input name="headline" value="{{ $c['headline'] ?? '' }}" class="field"></div>
+        <div><label class="label">Sub-headline</label><input name="subheadline" value="{{ $c['subheadline'] ?? '' }}" class="field"></div>
+        <div><label class="label">Button text</label><input name="cta_label" value="{{ $c['cta_label'] ?? '' }}" class="field"></div>
       @break
       @case('about')
-        <input name="title" value="{{ $c['title'] ?? '' }}" class="w-full border rounded px-3 py-2">
-        <textarea name="body" rows="5" class="w-full border rounded px-3 py-2">{{ $c['body'] ?? '' }}</textarea>
+        <div><label class="label">Title</label><input name="title" value="{{ $c['title'] ?? '' }}" class="field"></div>
+        <div><label class="label">Text</label><textarea name="body" rows="5" class="field">{{ $c['body'] ?? '' }}</textarea></div>
       @break
       @case('services')
-        <input name="title" value="{{ $c['title'] ?? '' }}" class="w-full border rounded px-3 py-2">
-        <input name="intro" value="{{ $c['intro'] ?? '' }}" class="w-full border rounded px-3 py-2" placeholder="Intro">
-        <textarea name="items" rows="5" class="w-full border rounded px-3 py-2 font-mono text-sm" placeholder="Name: description">{{ collect($c['items'] ?? [])->map(fn($i)=>$i['name'].(($i['description']??'')!==''?': '.$i['description']:''))->implode("\n") }}</textarea>
-        <p class="text-xs text-slate-500">One per line as “Name: description”.</p>
+        <div><label class="label">Title</label><input name="title" value="{{ $c['title'] ?? '' }}" class="field"></div>
+        <div><label class="label">Intro</label><input name="intro" value="{{ $c['intro'] ?? '' }}" class="field"></div>
+        <div><label class="label">Services</label><textarea name="items" rows="5" class="field">{{ collect($c['items'] ?? [])->map(fn($i)=>$i['name'].(($i['description']??'')!==''?': '.$i['description']:''))->implode("\n") }}</textarea><p class="hint">One per line: Name: description</p></div>
       @break
       @case('pricing')
-        <input name="title" value="{{ $c['title'] ?? '' }}" class="w-full border rounded px-3 py-2">
-        <textarea name="items" rows="5" class="w-full border rounded px-3 py-2 font-mono text-sm">{{ collect($c['items'] ?? [])->map(fn($i)=>$i['name'].' | '.($i['price']??''))->implode("\n") }}</textarea>
-        <p class="text-xs text-slate-500">One per line as “Item | price”.</p>
+        <div><label class="label">Title</label><input name="title" value="{{ $c['title'] ?? '' }}" class="field"></div>
+        <div><label class="label">Prices</label><textarea name="items" rows="5" class="field">{{ collect($c['items'] ?? [])->map(fn($i)=>$i['name'].' | '.($i['price']??''))->implode("\n") }}</textarea><p class="hint">One per line: Item | price</p></div>
       @break
       @case('contact')
-        @foreach(['phone','email','address'] as $f)<input name="{{ $f }}" value="{{ $c[$f] ?? '' }}" class="w-full border rounded px-3 py-2" placeholder="{{ ucfirst($f) }}">@endforeach
-        <textarea name="hours" rows="3" class="w-full border rounded px-3 py-2" placeholder="Opening hours">{{ $c['hours'] ?? '' }}</textarea>
-        <textarea name="socials" rows="2" class="w-full border rounded px-3 py-2" placeholder="Social links, one per line">{{ implode("\n",$c['socials'] ?? []) }}</textarea>
+        @foreach(['phone','email','address'] as $f)<div><label class="label capitalize">{{ $f }}</label><input name="{{ $f }}" value="{{ $c[$f] ?? '' }}" class="field"></div>@endforeach
+        <div><label class="label">Opening hours</label><textarea name="hours" rows="3" class="field">{{ $c['hours'] ?? '' }}</textarea></div>
+        <div><label class="label">Social links</label><textarea name="socials" rows="2" class="field">{{ implode("\n",$c['socials'] ?? []) }}</textarea><p class="hint">One link per line</p></div>
       @break
       @case('gallery')
-        <div class="flex flex-wrap gap-3">@foreach($c['images'] ?? [] as $img)<label class="text-xs text-center"><img src="{{ $img }}" class="h-24 rounded border"><input type="checkbox" name="remove[]" value="{{ $img }}"> remove</label>@endforeach</div>
+        <div class="flex flex-wrap gap-3">@foreach($c['images'] ?? [] as $img)<label class="text-xs text-center"><img src="{{ $img }}" alt="" class="h-24 w-24 object-cover rounded-lg border"><input type="checkbox" name="remove[]" value="{{ $img }}"> Remove</label>@endforeach</div>
       @break
     @endswitch
-    <button class="border rounded px-3 py-1.5 text-sm bg-white hover:bg-slate-50">Save edits</button>
+    <button class="btn btn-primary btn-sm">Save changes</button>
   </form>
-  <form method="post" action="{{ route('sections.regenerate',[$p,$s]) }}" class="mt-3 flex gap-2 border-t pt-3" onsubmit="this.querySelector('button').innerText='…'">@csrf
-    @if(in_array($s->type,['hero','about','services']))<input name="instruction" class="flex-1 border rounded px-3 py-1.5 text-sm" placeholder="Optional: e.g. “make it more formal”">@else<span class="flex-1 text-sm text-slate-500">Rebuilds from your confirmed facts. No AI wording involved.</span>@endif
-    <button class="bg-slate-800 text-white rounded px-3 py-1.5 text-sm">↻ Regenerate</button>
-  </form>
-</div>
+  <form method="post" action="{{ route('sections.regenerate',[$p,$s]) }}" class="flex flex-wrap gap-2 border-t border-[var(--line)] pt-3" onsubmit="this.querySelector('button').innerText='Rewriting…'">@csrf
+    @if(in_array($s->type,['hero','about','services']))<input name="instruction" class="field flex-1 min-w-[12rem] !py-1.5 text-sm" placeholder="Optional: make it more formal" aria-label="Rewrite instruction">@else<span class="flex-1 text-sm text-[var(--mute)] self-center">Rebuilds from your confirmed facts. No AI wording.</span>@endif
+    <button class="btn btn-sm">Regenerate section</button>
+  </form></div>
+</details>
 @endforeach
 
-@if($p->sections->count())
-<form method="post" action="{{ route('projects.publish',$p) }}">@csrf
-  <button class="bg-green-600 hover:bg-green-700 text-white rounded px-5 py-2.5 font-medium">🚀 {{ $p->status==='published' ? 'Publish latest changes' : 'Publish to a public URL' }}</button></form>
-@endif
+<details class="panel"><summary class="p-4 cursor-pointer font-bold display">Where this came from <span class="font-normal text-[var(--mute)] text-sm">{{ $p->sources->count() }} sources, {{ $p->facts->where('status','active')->count() }} facts</span></summary>
+  <div class="px-4 pb-4 border-t border-[var(--line)] pt-3 space-y-4 text-sm">
+  <ul class="space-y-1">@foreach($p->sources as $s)<li class="flex gap-2"><span class="shrink-0 rounded px-1.5 text-xs leading-5 {{ $s->status==='ok'?'bg-green-100 text-green-900':($s->status==='pending'?'bg-slate-100':'bg-red-100 text-red-900') }}">{{ $s->status==='ok'?'Read':ucfirst($s->status) }}</span><span class="break-all">{{ \Illuminate\Support\Str::limit($s->label,80) }} @if($s->note)<span class="text-[var(--mute)]">{{ \Illuminate\Support\Str::limit($s->note,140) }}</span>@endif</span></li>@endforeach</ul>
+  <table class="w-full"><tbody>@foreach($p->facts as $f)<tr class="border-t border-[var(--line)] {{ $f->status==='rejected'?'opacity-40 line-through':'' }}"><td class="py-1 pr-3 text-[var(--mute)] capitalize w-24">{{ $f->field }}</td><td class="pr-3">{{ $f->value }}</td><td class="text-xs text-[var(--mute)]">{{ \Illuminate\Support\Str::limit($f->origin,36) }}{{ $f->status!=='active' ? ' · '.$f->status : '' }}</td></tr>@endforeach</tbody></table></div></details>
+</div>
 
-{{-- Transparency --}}
-<details class="bg-white border rounded-xl p-5"><summary class="font-semibold cursor-pointer">Sources read ({{ $p->sources->count() }})</summary>
-  <ul class="mt-3 space-y-1 text-sm">@foreach($p->sources as $s)
-    <li><span class="inline-block w-16 text-xs rounded px-1.5 py-0.5 text-center {{ ['ok'=>'bg-green-100','blocked'=>'bg-red-100','failed'=>'bg-red-100','pending'=>'bg-slate-100'][$s->status] }}">{{ $s->status }}</span>
-    <span class="text-slate-500">{{ $s->kind }}</span> {{ \Illuminate\Support\Str::limit($s->label,80) }} @if($s->note)<span class="text-slate-500">· {{ \Illuminate\Support\Str::limit($s->note,140) }}</span>@endif</li>
-  @endforeach</ul></details>
-<details class="bg-white border rounded-xl p-5"><summary class="font-semibold cursor-pointer">Facts used ({{ $p->facts->where('status','active')->count() }})</summary>
-  <table class="mt-3 text-sm w-full"><tbody>@foreach($p->facts as $f)
-    <tr class="border-t {{ $f->status==='rejected'?'opacity-40 line-through':'' }}"><td class="py-1 pr-3 font-mono text-xs">{{ $f->field }}</td><td class="pr-3">{{ $f->value }}</td><td class="text-xs text-slate-500">{{ \Illuminate\Support\Str::limit($f->origin,40) }} @if($f->status!=='active')· {{ $f->status }}@endif</td></tr>
-  @endforeach</tbody></table></details>
+@if($has)
+<aside class="lg:sticky lg:top-4 self-start min-w-0" aria-label="Live preview">
+  <div class="rounded-xl overflow-hidden border-[1.5px] border-[var(--ink)] bg-white shadow-[6px_6px_0_var(--sun)]">
+    <div class="flex items-center gap-2 px-3 py-2 border-b border-[var(--line)] bg-[var(--soft)] text-xs">
+      <span class="w-2.5 h-2.5 rounded-full bg-[var(--ink)]/25"></span><span class="w-2.5 h-2.5 rounded-full bg-[var(--ink)]/25"></span><span class="w-2.5 h-2.5 rounded-full bg-[var(--ink)]/25"></span>
+      <span class="flex-1 truncate rounded bg-white px-2 py-1">{{ $liveUrl ? preg_replace('~^https?://~','',$liveUrl) : 'Preview, not published yet' }}</span>
+      <button type="button" class="btn btn-sm !py-0.5" onclick="pv.style.width='100%'">Desktop</button>
+      <button type="button" class="btn btn-sm !py-0.5" onclick="pv.style.width='390px'">Phone</button></div>
+    <div class="bg-[var(--line)]"><iframe id="pv" title="Website preview" src="{{ route('projects.preview',$p) }}?embed=1&t={{ time() }}" class="block mx-auto bg-white" style="width:100%;height:72vh;border:0"></iframe></div>
+  </div>
+</aside>
+@endif
+</div>
 @endsection
