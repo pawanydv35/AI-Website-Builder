@@ -4,7 +4,7 @@
 <title>@yield('title', 'AI Builds My Website')</title>
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500..800&family=Instrument+Sans:wght@400..700&display=swap" rel="stylesheet">
-<script src="https://cdn.tailwindcss.com"></script>
+<link rel="stylesheet" href="{{ asset('css/app.css') }}?v={{ @filemtime(public_path('css/app.css')) }}">
 <style>
 :root{--ink:#14262b;--mute:#5d6e72;--line:#d6dedd;--bg:#f3f6f5;--brand:#0f4c5c;--brand-d:#0a3844;--sun:#f2a900;--soft:#e4eeee}
 body{font-family:'Instrument Sans',system-ui,sans-serif;background:var(--bg);color:var(--ink);-webkit-font-smoothing:antialiased}

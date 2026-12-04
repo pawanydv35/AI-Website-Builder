@@ -10,7 +10,7 @@
 <title>{{ $p->business_name }}, {{ $p->city }}</title>
 <meta name="description" content="{{ $h['subheadline'] ?? $p->business_name }}">
 <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500..800&family=Instrument+Sans:wght@400..700&display=swap" rel="stylesheet">
-<script src="https://cdn.tailwindcss.com"></script>
+<link rel="stylesheet" href="{{ asset('css/app.css') }}?v={{ @filemtime(public_path('css/app.css')) }}">
 <style>
 :root{--a:hsl({{ $hue }} 55% 28%);--a2:hsl({{ $hue }} 45% 94%);--ink:#161b1c;--mute:#586365;--line:#dfe3e2;--sun:hsl({{ ($hue+150)%360 }} 90% 60%)}
 body{font-family:'Instrument Sans',system-ui,sans-serif;color:var(--ink);background:#fff;-webkit-font-smoothing:antialiased}

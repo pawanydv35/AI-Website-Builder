@@ -24,53 +24,74 @@ class Pipeline
         $p->update(['status' => 'processing']);
 
         $known = $p->sources()->pluck('url')->all();
-        foreach ($p->links ?? [] as $u) if (!in_array($u, $known)) $this->ingestUrl($p, $u, 'link');
-        if ($p->gbp_url && !in_array($p->gbp_url, $known)) $this->ingestUrl($p, $p->gbp_url, 'gbp');
-
+        $new = [];
+        foreach ($p->links ?? [] as $u) if (!in_array($u, $known) && ($s = $this->ingestUrl($p, $u, 'link', false))) $new[] = $s;
+        if ($p->gbp_url && !in_array($p->gbp_url, $known) && ($s = $this->ingestUrl($p, $p->gbp_url, 'gbp', false))) $new[] = $s;
         foreach ($p->sources()->where('kind', 'file')->where('status', 'pending')->get() as $s) {
             $s->text = $this->fetch->file(Storage::disk('public')->path($s->path), $s->mime);
             $s->status = 'ok';
             $s->save();
-            $this->extract($p, $s);
+            $new[] = $s;
         }
-        if (!$p->questions()->where('kind', 'disambiguation')->exists()) $this->discover($p);
+        // Speed: one Gemini call per source AND the business search all run in parallel.
+        $this->extractMany($p, $new, !$p->questions()->where('kind', 'disambiguation')->exists());
+        foreach ($new as $s) if (in_array($s->kind, ['link', 'gbp'])) $this->checkUseful($p, $s);
         $this->finalize($p);
     }
 
-    private function ingestUrl(Project $p, string $url, string $kind): void
+    private function ingestUrl(Project $p, string $url, string $kind, bool $extractNow = true): ?Source
     {
         $r = $this->fetch->url($url);
         $s = $p->sources()->create(['kind' => $kind, 'label' => $url, 'url' => $url, 'text' => $r['text'], 'status' => $r['status'], 'note' => $r['note']]);
-        if ($r['status'] === 'ok') {
-            $this->extract($p, $s);
-            if ($p->facts()->where('source_id', $s->id)->exists()) return;
-            $r['note'] = 'The page opened, but nothing verifiable about this business was found (login wall or generic page).';
-            $s->update(['status' => 'blocked', 'note' => $r['note']]);
-        }
-        $p->questions()->create([
-            'kind' => 'blocked_source', 'source_id' => $s->id,
-            'prompt' => "We couldn't read $url ({$r['note']}) Paste anything useful from it (bio, phone, hours, services, prices), or skip it.",
-        ]);
+        if ($r['status'] !== 'ok') { $this->askToPaste($p, $s, $r['note']); return null; }
+        if (!$extractNow) return $s;
+        $this->extract($p, $s);
+        $this->checkUseful($p, $s);
+        return null;
     }
 
-    /** Extract facts from ONE source. Every fact must carry a verbatim quote that exists in the source. */
-    private function extract(Project $p, Source $s): void
+    /** A page that opened but produced no verifiable facts (login wall, generic page) is treated as blocked. */
+    private function checkUseful(Project $p, Source $s): void
+    {
+        if ($s->status !== 'ok' || $p->facts()->where('source_id', $s->id)->exists()) return;
+        $note = 'The page opened, but nothing verifiable about this business was found (login wall or generic page).';
+        $s->update(['status' => 'blocked', 'note' => $note]);
+        $this->askToPaste($p, $s, $note);
+    }
+
+    private function askToPaste(Project $p, Source $s, ?string $note): void
+    {
+        $p->questions()->create(['kind' => 'blocked_source', 'source_id' => $s->id,
+            'prompt' => "We couldn't read {$s->url} ($note) Paste anything useful from it (bio, phone, hours, services, prices), or skip it."]);
+    }
+
+    /** Build the Gemini request that extracts facts from ONE source. */
+    private function extractJob(Project $p, Source $s): ?array
     {
         $prompt = "Extract facts about the business \"{$p->business_name}\" ({$p->city}) from the source below.\n"
             . "RULES: only facts explicitly stated; never infer or guess; ignore other businesses; if the source is not about this business return an empty list.\n"
             . "Fields: phone, email, address, hours (one string), category (e.g. salon), service (\"Name\" or \"Name: description as written\"), price (\"Item | amount exactly as written\"), about (one factual statement), social (full URL).\n"
             . "For each fact give \"evidence\": a SHORT VERBATIM quote from the source.\n"
             . 'Return JSON: {"facts":[{"field":"","value":"","evidence":""}]}' . "\n\nSOURCE: {$s->label}\n";
-        $parts = [];
-        $verify = filled($s->text);
-        if ($verify) {
-            $parts[] = ['text' => $prompt . mb_substr($s->text, 0, 30000)];
-        } elseif ($s->path && ($mime = $s->mime)) {
+        if (filled($s->text))
+            return ['verify' => true, 'job' => ['parts' => [['text' => $prompt . mb_substr($s->text, 0, 30000)]], 'json' => true]];
+        if ($s->path && $s->mime) {
             $b64 = base64_encode(Storage::disk('public')->get($s->path));
-            $parts = [['text' => $prompt . '(see attached file)'], ['inline_data' => ['mime_type' => $mime, 'data' => $b64]]];
-        } else return;
+            return ['verify' => false, 'job' => ['parts' => [['text' => $prompt . '(see attached file)'], ['inline_data' => ['mime_type' => $s->mime, 'data' => $b64]]], 'json' => true]];
+        }
+        return null;
+    }
 
-        $out = Gemini::json($this->ai->generate($parts, json: true)['text'])['facts'] ?? [];
+    private function extract(Project $p, Source $s): void
+    {
+        if (!($b = $this->extractJob($p, $s))) return;
+        $this->saveFacts($p, $s, $b['verify'], $this->ai->generate($b['job']['parts'], json: true)['text']);
+    }
+
+    /** Keep a fact only if its verbatim quote really exists in the source text. */
+    private function saveFacts(Project $p, Source $s, bool $verify, string $text): void
+    {
+        $out = Gemini::json($text)['facts'] ?? [];
         $norm = fn($t) => preg_replace('/[^a-z0-9]/', '', mb_strtolower((string) $t));
         foreach ($out as $f) {
             $field = $f['field'] ?? ''; $val = trim((string) ($f['value'] ?? ''));
@@ -81,14 +102,28 @@ class Pipeline
         }
     }
 
+    private function extractMany(Project $p, array $sources, bool $discover): void
+    {
+        $jobs = []; $meta = [];
+        foreach ($sources as $s) if ($b = $this->extractJob($p, $s)) { $jobs[] = $b['job']; $meta[] = [$s, $b['verify']]; }
+        if ($discover) $jobs[] = $this->discoverJob($p);
+        if (!$jobs) return;
+        $res = $this->ai->batch($jobs);
+        foreach ($meta as $i => [$s, $v]) $this->saveFacts($p, $s, $v, $res[$i]['text'] ?? '');
+        if ($discover) $this->saveDiscovery($p, $res[count($jobs) - 1]);
+    }
+
     // ───────────── 2. Web search + "which business?" ─────────────
-    private function discover(Project $p): void
+    private function discoverJob(Project $p): array
     {
         $hints = trim(($p->gbp_url ? "Google listing the owner gave: {$p->gbp_url}\n" : '') . implode("\n", $p->links ?? []));
-        $res = $this->ai->generate(
+        return ['search' => true, 'parts' =>
             "Use Google Search to find real businesses named \"{$p->business_name}\" in or near {$p->city}. Different businesses with similar names count separately. "
-            . "Never invent one; return an empty list if you find none. Return ONLY JSON: {\"candidates\":[{\"name\":\"\",\"address\":\"\",\"website\":\"\",\"summary\":\"\"}]} (max 5).\n$hints",
-            search: true);
+            . "Never invent one; return an empty list if you find none. Return ONLY JSON: {\"candidates\":[{\"name\":\"\",\"address\":\"\",\"website\":\"\",\"summary\":\"\"}]} (max 5).\n$hints"];
+    }
+
+    private function saveDiscovery(Project $p, array $res): void
+    {
         $c = array_slice(Gemini::json($res['text'])['candidates'] ?? [], 0, 5);
         $p->sources()->create(['kind' => 'search', 'label' => "Web search: businesses named \"{$p->business_name}\" in {$p->city}", 'status' => 'ok',
             'note' => $this->searchNote($res['sources'], count($c) . ' possible business(es) found')]);

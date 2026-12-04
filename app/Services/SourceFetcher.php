@@ -15,7 +15,7 @@ class SourceFetcher
             while (true) {
                 $this->assertPublic($cur);   // SSRF guard, re-checked on every redirect hop
                 $r = Http::withUserAgent('Mozilla/5.0 (compatible; SiteBuilderBot/1.0)')
-                    ->timeout(15)->withOptions(['allow_redirects' => false])->get($cur);
+                    ->connectTimeout(5)->timeout(8)->withOptions(['allow_redirects' => false])->get($cur);
                 if ($r->redirect() && $hops++ < 4) { $cur = $this->absolute($cur, $r->header('Location')); continue; }
                 break;
             }

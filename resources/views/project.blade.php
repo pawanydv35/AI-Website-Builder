@@ -152,7 +152,7 @@
       <span class="flex-1 truncate rounded bg-white px-2 py-1">{{ $liveUrl ? preg_replace('~^https?://~','',$liveUrl) : 'Preview, not published yet' }}</span>
       <button type="button" class="btn btn-sm !py-0.5" onclick="pv.style.width='100%'">Desktop</button>
       <button type="button" class="btn btn-sm !py-0.5" onclick="pv.style.width='390px'">Phone</button></div>
-    <div class="bg-[var(--line)]"><iframe id="pv" title="Website preview" src="{{ route('projects.preview',$p) }}?embed=1&t={{ time() }}" class="block mx-auto bg-white" style="width:100%;height:72vh;border:0"></iframe></div>
+    <div class="bg-[var(--line)]"><iframe id="pv" loading="lazy" title="Website preview" src="{{ route('projects.preview',$p) }}?embed=1&t={{ time() }}" class="block mx-auto bg-white" style="width:100%;height:72vh;border:0"></iframe></div>
   </div>
 </aside>
 @endif
