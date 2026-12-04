@@ -53,6 +53,7 @@
     <label class="block cursor-pointer"><input type="radio" name="choice" value="{{ $o['id'] }}" class="peer sr-only">
       <span class="block rounded-lg border-[1.5px] border-[var(--line)] p-3 peer-checked:border-[var(--brand)] peer-checked:bg-[var(--soft)]"><b>{{ $o['value'] }}</b><br><span class="text-sm text-[var(--mute)]">from {{ \Illuminate\Support\Str::limit($o['origin'],70) }}</span></span></label>
     @endforeach
+    @if(in_array($q->field,['phone','email']))<label class="block cursor-pointer"><input type="radio" name="choice" value="all" class="peer sr-only"><span class="block rounded-lg border-[1.5px] border-[var(--line)] p-3 peer-checked:border-[var(--brand)] peer-checked:bg-[var(--soft)]">Both are right. Show both.</span></label>@endif
     <label class="flex items-center gap-2 rounded-lg border-[1.5px] border-[var(--line)] p-3"><input type="radio" name="choice" value="custom"> Something else <input name="custom" class="field !py-1 flex-1" aria-label="Another value"></label>
     <div class="flex flex-wrap gap-2"><button class="btn btn-primary">Use this</button><button name="choice" value="skip" formnovalidate class="btn">Leave it off the site</button></div>
   @else
@@ -117,6 +118,25 @@
   </form></div>
 </details>
 @endforeach
+
+@php($searches=$p->sources->where('kind','search')->reverse())
+<section class="panel p-5 space-y-3 border-l-[6px] !border-l-[var(--brand)]" aria-labelledby="wsh">
+  <h2 id="wsh" class="display text-xl font-bold">Web search</h2>
+  <p class="text-sm text-[var(--mute)]">Look the business up on the open web. A finding is kept only if it contains a quotable fact, and disagreements are put to you.</p>
+  <form method="post" action="{{ route('projects.search',$p) }}" class="flex flex-wrap gap-2" onsubmit="this.querySelector('button').innerText='Searching…'">@csrf
+    <input id="wq" name="query" required maxlength="200" class="field flex-1 min-w-[14rem]" placeholder="What should we look for?" aria-label="Search query">
+    <button class="btn btn-primary">Search the web</button></form>
+  <div class="flex flex-wrap gap-2">@foreach(['Opening hours','Menu and prices','Services offered','Phone and address','Social media pages'] as $t)<button type="button" class="text-xs font-semibold border rounded-full px-2.5 py-1 bg-white hover:bg-slate-100" onclick="wq.value=this.innerText;wq.focus()">{{ $t }}</button>@endforeach</div>
+  @foreach($searches as $s)
+  <div class="rounded-lg border border-[var(--line)] p-3 text-sm">
+    <div class="flex justify-between gap-3"><b class="break-words">{{ \Illuminate\Support\Str::limit(preg_replace('/^Web search: /','',$s->label),90) }}</b>
+      <span class="shrink-0 text-xs rounded-full px-2 py-0.5 bg-[var(--soft)]">{{ $p->facts->where('source_id',$s->id)->count() }} facts</span></div>
+    @php($lines=collect(explode("\n",(string)$s->note)))
+    <div class="text-[var(--mute)] text-xs mt-1">{{ $lines->first() }}</div>
+    <div class="flex flex-wrap gap-1.5 mt-2">@foreach($lines->skip(1)->map(fn($l)=>explode('|',$l,2))->filter(fn($x)=>count($x)===2) as [$t,$u])<a class="text-xs border rounded-full px-2 py-0.5 hover:bg-slate-100" href="{{ $u }}" target="_blank" rel="noopener noreferrer">{{ \Illuminate\Support\Str::limit($t,28) }} ↗</a>@endforeach</div>
+  </div>
+  @endforeach
+</section>
 
 <details class="panel"><summary class="p-4 cursor-pointer font-bold display">Where this came from <span class="font-normal text-[var(--mute)] text-sm">{{ $p->sources->count() }} sources, {{ $p->facts->where('status','active')->count() }} facts</span></summary>
   <div class="px-4 pb-4 border-t border-[var(--line)] pt-3 space-y-4 text-sm">

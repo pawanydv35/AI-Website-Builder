@@ -6,7 +6,7 @@ use Illuminate\Support\Facades\Storage;
 
 class Pipeline
 {
-    const SINGLE = ['phone', 'email', 'address', 'hours', 'category'];
+    const SINGLE = ['phone', 'email', 'address', 'hours'];
     const FIELDS = ['phone', 'email', 'address', 'hours', 'category', 'service', 'price', 'about', 'social'];
     const AI_SECTIONS = ['hero', 'about', 'services'];
     const SCHEMA = [
@@ -41,7 +41,12 @@ class Pipeline
     {
         $r = $this->fetch->url($url);
         $s = $p->sources()->create(['kind' => $kind, 'label' => $url, 'url' => $url, 'text' => $r['text'], 'status' => $r['status'], 'note' => $r['note']]);
-        if ($r['status'] === 'ok') { $this->extract($p, $s); return; }
+        if ($r['status'] === 'ok') {
+            $this->extract($p, $s);
+            if ($p->facts()->where('source_id', $s->id)->exists()) return;
+            $r['note'] = 'The page opened, but nothing verifiable about this business was found (login wall or generic page).';
+            $s->update(['status' => 'blocked', 'note' => $r['note']]);
+        }
         $p->questions()->create([
             'kind' => 'blocked_source', 'source_id' => $s->id,
             'prompt' => "We couldn't read $url ({$r['note']}) Paste anything useful from it (bio, phone, hours, services, prices), or skip it.",
@@ -85,6 +90,8 @@ class Pipeline
             . "Never invent one; return an empty list if you find none. Return ONLY JSON: {\"candidates\":[{\"name\":\"\",\"address\":\"\",\"website\":\"\",\"summary\":\"\"}]} (max 5).\n$hints",
             search: true);
         $c = array_slice(Gemini::json($res['text'])['candidates'] ?? [], 0, 5);
+        $p->sources()->create(['kind' => 'search', 'label' => "Web search: businesses named \"{$p->business_name}\" in {$p->city}", 'status' => 'ok',
+            'note' => $this->searchNote($res['sources'], count($c) . ' possible business(es) found')]);
         if (!$c) return;
         $p->questions()->create([
             'kind' => 'disambiguation',
@@ -102,9 +109,27 @@ class Pipeline
             search: true);
         $text = "Business: {$c['name']}\nAddress: {$c['address']}\nWebsite: " . ($c['website'] ?? '') . "\nSummary: " . ($c['summary'] ?? '') . "\n\n" . $res['text'];
         $s = $p->sources()->create(['kind' => 'search', 'label' => "Web search: {$c['name']}", 'text' => $text, 'status' => 'ok',
-            'note' => 'Via Google Search grounding: ' . implode(', ', array_slice($res['sources'], 0, 5))]);
+            'note' => $this->searchNote($res['sources'])]);
         $this->extract($p, $s);
         if (!empty($c['website']) && !$p->sources()->where('url', $c['website'])->exists()) $this->ingestUrl($p, $c['website'], 'link');
+    }
+
+    /** Owner-triggered web search: grounded answer becomes a source; facts still need a verbatim quote. */
+    public function webSearch(Project $p, string $query): void
+    {
+        set_time_limit(300);
+        $res = $this->ai->generate(
+            "Using Google Search, find what public sources state about the business \"{$p->business_name}\" in {$p->city} for this request: {$query}\n"
+            . "Report ONLY what sources explicitly state about THIS business (phone, email, address, hours, services, prices, social links, short description). "
+            . "Write 'unknown' for anything not found. Never guess. Ignore other businesses with similar names.", search: true);
+        $s = $p->sources()->create(['kind' => 'search', 'label' => "Web search: $query", 'text' => $res['text'], 'status' => 'ok', 'note' => $this->searchNote($res['sources'])]);
+        $this->extract($p, $s);
+        $this->finalize($p);
+    }
+
+    private function searchNote(array $links, string $head = 'Google Search grounding'): string
+    {
+        return $head . "\n" . collect($links)->take(8)->map(fn($l) => $l['title'] . '|' . $l['uri'])->implode("\n");
     }
 
     // ───────────── 3. Conflicts + missing info → questions ─────────────
@@ -124,12 +149,42 @@ class Pipeline
         };
     }
 
+    private function same(string $field, string $a, string $b): bool
+    {
+        $a = $this->norm($field, $a); $b = $this->norm($field, $b);
+        if ($a === $b) return true;
+        return in_array($field, ['address', 'hours']) && min(strlen($a), strlen($b)) >= 8 && (str_contains($a, $b) || str_contains($b, $a));
+    }
+
+    /** Same item priced differently by two sources → ask. Same item, same price → de-duplicate. */
+    private function detectPriceConflicts(Project $p): void
+    {
+        $amt = fn($f) => preg_replace('/\D/', '', explode('|', $f->value, 2)[1] ?? '');
+        $groups = $p->facts()->where('field', 'price')->whereIn('status', ['active', 'conflict'])->get()
+            ->reject(fn($f) => $f->origin === 'user')
+            ->groupBy(fn($f) => $this->norm('x', explode('|', $f->value, 2)[0]));
+        foreach ($groups as $fs) {
+            $distinct = $fs->unique($amt)->values();
+            $fs->diff($distinct)->each->update(['status' => 'rejected']);
+            if ($distinct->count() < 2) continue;
+            $ids = $distinct->pluck('id');
+            if ($p->openQuestions()->where('kind', 'conflict')->where('field', 'price')->get()->contains(fn($q) => collect($q->options)->pluck('id')->intersect($ids)->isNotEmpty())) continue;
+            $distinct->each->update(['status' => 'conflict']);
+            $item = trim(explode('|', $distinct->first()->value, 2)[0]);
+            $p->questions()->create(['kind' => 'conflict', 'field' => 'price', 'prompt' => "Your sources show different prices for \"$item\". Which is right?",
+                'options' => $distinct->map(fn($f) => ['id' => $f->id, 'value' => $f->value, 'origin' => $f->origin])->all()]);
+        }
+    }
+
     private function detectConflicts(Project $p): void
     {
+        $this->detectPriceConflicts($p);
         foreach (self::SINGLE as $field) {
             $facts = $p->facts()->where('field', $field)->whereIn('status', ['active', 'conflict'])->get();
             if ($facts->contains('origin', 'user')) continue;           // user already decided
-            $distinct = $facts->unique(fn($f) => $this->norm($field, $f->value));
+            if ($p->questions()->where('kind', 'conflict')->where('field', $field)->where('resolved', true)->exists()) continue;
+            $distinct = collect();
+            foreach ($facts as $f) if (!$distinct->contains(fn($d) => $this->same($field, $d->value, $f->value))) $distinct->push($f);
             if ($distinct->count() < 2) { $facts->each->update(['status' => 'active']); continue; }
             if ($p->openQuestions()->where('kind', 'conflict')->where('field', $field)->exists()) continue;
             $facts->each->update(['status' => 'conflict']);
@@ -170,8 +225,10 @@ class Pipeline
                 }
                 break;
             case 'conflict':
-                $p->facts()->where('field', $q->field)->where('status', 'conflict')->get()->each(
-                    fn($f) => $f->update(['status' => ($choice !== 'custom' && $choice !== 'skip' && $f->id == $choice) || $this->sameAsChosen($p, $q->field, $choice, $f) ? 'active' : 'rejected']));
+                $base = $p->facts()->where('field', $q->field)->where('status', 'conflict');
+                if ($q->field === 'price') $base->whereIn('id', collect($q->options)->pluck('id'));
+                $base->get()->each(fn($f) => $f->update(['status' => $choice === 'all'
+                    || (!in_array($choice, ['custom', 'skip']) && ($f->id == $choice || $this->sameAsChosen($p, $q->field, $choice, $f))) ? 'active' : 'rejected']));
                 if ($choice === 'custom' && $custom !== '') $user($q->field, $custom);
                 break;
             case 'missing':
@@ -198,6 +255,7 @@ class Pipeline
         $multi = ['service' => 'services', 'price' => 'prices', 'about' => 'about_facts', 'social' => 'socials'];
         foreach ($p->facts()->where('status', 'active')->get() as $f) {
             if (isset($multi[$f->field])) $out[$multi[$f->field]][] = $f->value;
+            elseif (in_array($f->field, ['phone', 'email']) && isset($out[$f->field])) { if (!str_contains($out[$f->field], $f->value)) $out[$f->field] .= ' / ' . $f->value; }
             else $out[$f->field] = $f->value;
         }
         foreach ($out as $k => $v) if (is_array($v)) $out[$k] = array_values(array_unique($v));

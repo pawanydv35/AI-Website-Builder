@@ -26,7 +26,7 @@ class Gemini
 
         $cand = $r->json('candidates.0');
         $text = collect($cand['content']['parts'] ?? [])->pluck('text')->implode('');
-        $sources = collect($cand['groundingMetadata']['groundingChunks'] ?? [])->pluck('web.uri')->filter()->unique()->values()->all();
+        $sources = collect($cand['groundingMetadata']['groundingChunks'] ?? [])->map(fn($c) => ['title' => str_replace(['|', "\n"], ' ', $c['web']['title'] ?? 'source'), 'uri' => $c['web']['uri'] ?? null])->filter(fn($x) => $x['uri'])->unique('uri')->values()->all();
         return ['text' => $text, 'sources' => $sources];
     }
 

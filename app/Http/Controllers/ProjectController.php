@@ -78,6 +78,12 @@ class ProjectController extends Controller
         return back()->with('ok', 'Published at ' . url('/s/' . $project->slug));
     }
 
+    public function search(Request $r, Project $project)
+    {
+        $q = $r->validate(['query' => 'required|string|max:200'])['query'];
+        return $this->guarded($project, fn() => $this->pipe->webSearch($project, $q), 'Web search finished. New facts, if any, are listed under "Where this came from". Regenerate to use them.');
+    }
+
     public function preview(Project $project) { return view('site', ['p' => $project, 'preview' => true]); }
 
     public function site(string $slug)

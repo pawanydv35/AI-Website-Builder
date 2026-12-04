@@ -1,7 +1,7 @@
 @php
   $s=$p->sections->keyBy('type'); $h=$s['hero']->content ?? []; $ct=$s['contact']->content ?? [];
   $hue=crc32($p->business_name)%360;
-  $tel=!empty($ct['phone'])?'tel:'.preg_replace('/[^\d+]/','',$ct['phone']):null;
+  $tel=!empty($ct['phone'])?'tel:'.preg_replace('/[^\d+]/','',explode('/',$ct['phone'])[0]):null;
   $cta=$tel ?: (!empty($ct['email'])?'mailto:'.$ct['email']:'#contact');
 @endphp
 <!doctype html>

@@ -24,6 +24,8 @@ class SourceFetcher
         }
         if (in_array($r->status(), [401, 403, 429, 451, 999]))
             return ['status' => 'blocked', 'text' => '', 'note' => "Site refused automated access (HTTP {$r->status()})."];
+        if (preg_match('~(consent|accounts)\.google\.|/login|/signin|/accounts/login~i', $cur))
+            return ['status' => 'blocked', 'text' => '', 'note' => 'Redirected to a consent or login page.'];
         if ($r->failed()) return ['status' => 'failed', 'text' => '', 'note' => "HTTP {$r->status()}"];
 
         [$text, $metaCount, $bodyLen] = $this->parse($r->body());
