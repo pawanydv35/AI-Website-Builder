@@ -99,6 +99,8 @@ class ProjectController extends Controller
             report($e);
             return redirect()->route('projects.show', $p)->with('error', 'Something went wrong: ' . $e->getMessage() . ' (you can retry)');
         }
+        if ($this->pipe->issues)
+            return redirect()->route('projects.show', $p)->with('error', 'Gemini is rate-limiting, so some sources were skipped. Wait about a minute, then click "Re-read sources". Nothing was lost.');
         return redirect()->route('projects.show', $p)->with('ok', $ok);
     }
 }

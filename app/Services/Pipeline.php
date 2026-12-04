@@ -17,6 +17,9 @@ class Pipeline
 
     public function __construct(private Gemini $ai, private SourceFetcher $fetch) {}
 
+    /** Problems from this request (e.g. rate limits), shown to the owner instead of crashing. */
+    public array $issues = [];
+
     // ───────────── 1. Ingest + extract ─────────────
     public function run(Project $p): void
     {
@@ -33,7 +36,13 @@ class Pipeline
             $s->save();
             $new[] = $s;
         }
-        // Speed: one Gemini call per source AND the business search all run in parallel.
+        // Retry sources that failed earlier because of a rate limit; failed web searches are simply re-run.
+        $p->sources()->where('kind', 'search')->where('status', 'failed')->delete();
+        foreach ($p->sources()->where('status', 'failed')->where('kind', '!=', 'search')->where('note', 'like', 'Rate limit or API error%')->get() as $s) {
+            $s->update(['status' => 'ok', 'note' => null]);
+            $new[] = $s;
+        }
+        // Calls are paced and run with limited concurrency (see Gemini::batch).
         $this->extractMany($p, $new, !$p->questions()->where('kind', 'disambiguation')->exists());
         foreach ($new as $s) if (in_array($s->kind, ['link', 'gbp'])) $this->checkUseful($p, $s);
         $this->finalize($p);
@@ -74,12 +83,18 @@ class Pipeline
             . "For each fact give \"evidence\": a SHORT VERBATIM quote from the source.\n"
             . 'Return JSON: {"facts":[{"field":"","value":"","evidence":""}]}' . "\n\nSOURCE: {$s->label}\n";
         if (filled($s->text))
-            return ['verify' => true, 'job' => ['parts' => [['text' => $prompt . mb_substr($s->text, 0, 30000)]], 'json' => true]];
+            return ['verify' => true, 'job' => ['parts' => [['text' => $prompt . mb_substr($s->text, 0, 12000)]], 'json' => true]];
         if ($s->path && $s->mime) {
             $b64 = base64_encode(Storage::disk('public')->get($s->path));
             return ['verify' => false, 'job' => ['parts' => [['text' => $prompt . '(see attached file)'], ['inline_data' => ['mime_type' => $s->mime, 'data' => $b64]]], 'json' => true]];
         }
         return null;
+    }
+
+    private function failSource(Source $s, string $err): void
+    {
+        $s->update(['status' => 'failed', 'note' => 'Rate limit or API error while reading this source. Wait a minute, then click "Re-read sources". (' . \Illuminate\Support\Str::limit($err, 120) . ')']);
+        $this->issues[] = $err;
     }
 
     private function extract(Project $p, Source $s): void
@@ -109,8 +124,18 @@ class Pipeline
         if ($discover) $jobs[] = $this->discoverJob($p);
         if (!$jobs) return;
         $res = $this->ai->batch($jobs);
-        foreach ($meta as $i => [$s, $v]) $this->saveFacts($p, $s, $v, $res[$i]['text'] ?? '');
-        if ($discover) $this->saveDiscovery($p, $res[count($jobs) - 1]);
+        foreach ($meta as $i => [$s, $v]) {
+            if (!empty($res[$i]['error'])) { $this->failSource($s, $res[$i]['error']); continue; }
+            $this->saveFacts($p, $s, $v, $res[$i]['text'] ?? '');
+        }
+        if ($discover) {
+            $d = $res[count($jobs) - 1];
+            if (!empty($d['error'])) {
+                $p->sources()->create(['kind' => 'search', 'label' => 'Web search: businesses with this name', 'status' => 'failed',
+                    'note' => 'Rate limit or API error. Use the Web search panel to try again.']);
+                $this->issues[] = $d['error'];
+            } else $this->saveDiscovery($p, $d);
+        }
     }
 
     // ───────────── 2. Web search + "which business?" ─────────────
