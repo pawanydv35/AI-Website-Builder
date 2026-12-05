@@ -15,7 +15,7 @@ class Pipeline
         'services' => '"services":{"title":"","intro":"","items":[{"name":"","description":""}]}',
     ];
 
-    public function __construct(private Gemini $ai, private SourceFetcher $fetch) {}
+    public function __construct(private Gemini $ai, private SourceFetcher $fetch, private WebSearch $web) {}
 
     /** Problems from this request (e.g. rate limits), shown to the owner instead of crashing. */
     public array $issues = [];
@@ -121,30 +121,49 @@ class Pipeline
     {
         $jobs = []; $meta = [];
         foreach ($sources as $s) if ($b = $this->extractJob($p, $s)) { $jobs[] = $b['job']; $meta[] = [$s, $b['verify']]; }
-        if ($discover) $jobs[] = $this->discoverJob($p);
-        if (!$jobs) return;
-        $res = $this->ai->batch($jobs);
-        foreach ($meta as $i => [$s, $v]) {
-            if (!empty($res[$i]['error'])) { $this->failSource($s, $res[$i]['error']); continue; }
-            $this->saveFacts($p, $s, $v, $res[$i]['text'] ?? '');
+        if ($jobs) {
+            $res = $this->ai->batch($jobs);
+            foreach ($meta as $i => [$s, $v]) {
+                if (!empty($res[$i]['error'])) { $this->failSource($s, $res[$i]['error']); continue; }
+                $this->saveFacts($p, $s, $v, $res[$i]['text'] ?? '');
+            }
         }
-        if ($discover) {
-            $d = $res[count($jobs) - 1];
-            if (!empty($d['error'])) {
+        // The web search is the heaviest call (search results are added to the prompt), so it runs alone, last.
+        if ($discover && config('sitebuilder.auto_search')) {
+            try {
+                if (config('sitebuilder.search_provider') === 'gemini') $this->saveDiscovery($p, $this->ai->generate($this->discoverJob($p)['parts'], search: true));
+                else $this->discoverViaWeb($p);
+            }
+            catch (\Throwable $e) {
                 $p->sources()->create(['kind' => 'search', 'label' => 'Web search: businesses with this name', 'status' => 'failed',
                     'note' => 'Rate limit or API error. Use the Web search panel to try again.']);
-                $this->issues[] = $d['error'];
-            } else $this->saveDiscovery($p, $d);
+                $this->issues[] = $e->getMessage();
+            }
         }
     }
 
     // ───────────── 2. Web search + "which business?" ─────────────
+    /** Plain web search, then ONE small Gemini call that reads only the result snippets. */
+    private function discoverViaWeb(Project $p): void
+    {
+        $results = $this->web->search("{$p->business_name} {$p->city}", 8);
+        if (!$results) throw new \RuntimeException('Web search returned no results (the search site may be blocking this network).');
+        $list = collect($results)->map(fn($r, $i) => ($i + 1) . ". {$r['title']} | {$r['url']} | {$r['snippet']}")->implode("\n");
+        $res = $this->ai->generate(
+            "From ONLY these web search results, list the distinct real businesses called \"{$p->business_name}\" in or near {$p->city}. Use nothing outside the results; leave a field empty if it is not in the results. "
+            . "\"website\" must be a URL from the results. \"details\" is plain text copied from the results about that business (phone, hours, services, prices, social links). "
+            . "Return ONLY JSON: {\"candidates\":[{\"name\":\"\",\"address\":\"\",\"website\":\"\",\"summary\":\"\",\"details\":\"\"}]} (max 3). Empty list if none match.\n\n$list", json: true);
+        $res['sources'] = collect($results)->map(fn($r) => ['title' => \Illuminate\Support\Str::limit($r['title'], 40), 'uri' => $r['url']])->all();
+        $this->saveDiscovery($p, $res);
+    }
+
     private function discoverJob(Project $p): array
     {
         $hints = trim(($p->gbp_url ? "Google listing the owner gave: {$p->gbp_url}\n" : '') . implode("\n", $p->links ?? []));
         return ['search' => true, 'parts' =>
             "Use Google Search to find real businesses named \"{$p->business_name}\" in or near {$p->city}. Different businesses with similar names count separately. "
-            . "Never invent one; return an empty list if you find none. Return ONLY JSON: {\"candidates\":[{\"name\":\"\",\"address\":\"\",\"website\":\"\",\"summary\":\"\"}]} (max 5).\n$hints"];
+            . "Never invent one; return an empty list if you find none. For each, \"details\" is plain text listing ONLY what public sources state about that business: phone, email, opening hours, services, prices, social links (write nothing you did not find). "
+            . "Return ONLY JSON: {\"candidates\":[{\"name\":\"\",\"address\":\"\",\"website\":\"\",\"summary\":\"\",\"details\":\"\"}]} (max 3).\n$hints"];
     }
 
     private function saveDiscovery(Project $p, array $res): void
@@ -164,25 +183,44 @@ class Pipeline
 
     private function enrich(Project $p, array $c): void
     {
-        $res = $this->ai->generate(
-            "Using Google Search, report ONLY what public sources state about the business \"{$c['name']}\" at \"{$c['address']}\": phone, email, opening hours, services, prices, social links. Write 'unknown' for anything not found. Do not guess.",
-            search: true);
-        $text = "Business: {$c['name']}\nAddress: {$c['address']}\nWebsite: " . ($c['website'] ?? '') . "\nSummary: " . ($c['summary'] ?? '') . "\n\n" . $res['text'];
-        $s = $p->sources()->create(['kind' => 'search', 'label' => "Web search: {$c['name']}", 'text' => $text, 'status' => 'ok',
-            'note' => $this->searchNote($res['sources'])]);
+        if (!empty($c['details'])) {
+            $detail = $c['details']; $note = 'From the earlier web search (Google Search grounding)';
+        } else {   // older questions without stored details
+            $res = $this->ai->generate(
+                "Using Google Search, report ONLY what public sources state about the business \"{$c['name']}\" at \"{$c['address']}\": phone, email, opening hours, services, prices, social links. Write 'unknown' for anything not found. Do not guess.",
+                search: true);
+            $detail = $res['text']; $note = $this->searchNote($res['sources']);
+        }
+        $text = "Business: {$c['name']}\nAddress: {$c['address']}\nWebsite: " . ($c['website'] ?? '') . "\nSummary: " . ($c['summary'] ?? '') . "\n\n" . $detail;
+        $s = $p->sources()->create(['kind' => 'search', 'label' => "Web search: {$c['name']}", 'text' => $text, 'status' => 'ok', 'note' => $note]);
         $this->extract($p, $s);
         if (!empty($c['website']) && !$p->sources()->where('url', $c['website'])->exists()) $this->ingestUrl($p, $c['website'], 'link');
     }
 
-    /** Owner-triggered web search: grounded answer becomes a source; facts still need a verbatim quote. */
+    /** Owner-triggered web search: results become a source; facts still need a verbatim quote. */
     public function webSearch(Project $p, string $query): void
     {
         set_time_limit(300);
-        $res = $this->ai->generate(
-            "Using Google Search, find what public sources state about the business \"{$p->business_name}\" in {$p->city} for this request: {$query}\n"
-            . "Report ONLY what sources explicitly state about THIS business (phone, email, address, hours, services, prices, social links, short description). "
-            . "Write 'unknown' for anything not found. Never guess. Ignore other businesses with similar names.", search: true);
-        $s = $p->sources()->create(['kind' => 'search', 'label' => "Web search: $query", 'text' => $res['text'], 'status' => 'ok', 'note' => $this->searchNote($res['sources'])]);
+        if (config('sitebuilder.search_provider') === 'gemini') {
+            $res = $this->ai->generate(
+                "Using Google Search, find what public sources state about the business \"{$p->business_name}\" in {$p->city} for this request: {$query}\n"
+                . "Report ONLY what sources explicitly state about THIS business (phone, email, address, hours, services, prices, social links, short description). "
+                . "Write 'unknown' for anything not found. Never guess. Ignore other businesses with similar names.", search: true);
+            $text = $res['text']; $links = $res['sources'];
+        } else {
+            $results = $this->web->search("{$p->business_name} {$p->city} $query", 8);
+            if (!$results) throw new \RuntimeException('Web search returned no results (the search site may be blocking this network). Try a different query.');
+            $text = ''; $links = [];
+            foreach ($results as $r) {
+                $text .= "[{$r['title']}] {$r['url']}\n{$r['snippet']}\n\n";
+                $links[] = ['title' => \Illuminate\Support\Str::limit($r['title'], 40), 'uri' => $r['url']];
+            }
+            foreach (array_slice($results, 0, 3) as $r) {   // read the top pages too (public addresses only)
+                $page = $this->fetch->url($r['url']);
+                if ($page['status'] === 'ok') $text .= "PAGE {$r['url']}:\n" . mb_substr($page['text'], 0, 2500) . "\n\n";
+            }
+        }
+        $s = $p->sources()->create(['kind' => 'search', 'label' => "Web search: $query", 'text' => $text, 'status' => 'ok', 'note' => $this->searchNote($links)]);
         $this->extract($p, $s);
         $this->finalize($p);
     }

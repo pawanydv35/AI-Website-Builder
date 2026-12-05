@@ -99,8 +99,12 @@ class ProjectController extends Controller
             report($e);
             return redirect()->route('projects.show', $p)->with('error', 'Something went wrong: ' . $e->getMessage() . ' (you can retry)');
         }
-        if ($this->pipe->issues)
-            return redirect()->route('projects.show', $p)->with('error', 'Gemini is rate-limiting, so some sources were skipped. Wait about a minute, then click "Re-read sources". Nothing was lost.');
+        if ($this->pipe->issues) {
+            $err = (string) $this->pipe->issues[0];
+            \Illuminate\Support\Facades\Log::warning('Pipeline issue: ' . $err);
+            $hint = str_contains($err, 'limit: 0') ? ' Limit 0 means this model or feature is not available on your key: try another GEMINI_MODEL.' : '';
+            return redirect()->route('projects.show', $p)->with('error', 'Some sources were skipped. Gemini said: ' . \Illuminate\Support\Str::limit($err, 280) . $hint . ' Wait a minute, then click "Re-read sources".');
+        }
         return redirect()->route('projects.show', $p)->with('ok', $ok);
     }
 }
